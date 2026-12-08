@@ -457,6 +457,7 @@ const Demo = {
   },
   async call(action, p) {
     await sleep(200);
+    if (action === 'who') { const st = this.db().settings; return { adminMember: st.adminMember || 'm_me', members: st.members.map(m => ({ id: m.id, name: m.name, emoji: m.emoji })) }; }
     const role = String(p.pin) === this.PIN ? 'admin' : String(p.pin) === this.FAMILY_PIN ? 'family' : null;
     if (!role) throw new ApiError('wrong_pin');
     if (['update', 'remove', 'saveSettings'].includes(action) && role !== 'admin') throw new ApiError('admin_only');
@@ -509,7 +510,7 @@ async function api(action, payload = {}, pinOverride) {
 
 /* =================== สถานะแอป =================== */
 const S = {
-  pin: store.get('kmt_pin', null), me: store.get('kmt_me', null), role: store.get('kmt_role', null), view: null,
+  pin: null, me: null, role: null, view: null, who: null, pick: null, hiddenAt: 0,
   settings: null, tx: [], tab: 'home', unit: 'month', anchor: todayStr(),
   lastLoad: 0, draft: null, dirty: false, form: null, voice: null, slips: {}
 };
@@ -519,9 +520,9 @@ function applyData(data) {
   S.settings = data.settings || deepCopy(DEFAULT_SETTINGS);
   S.settings.learned = S.settings.learned || {};
   S.tx = data.transactions || [];
-  if (data.role) { S.role = data.role; store.set('kmt_role', S.role); }
+  if (data.role) S.role = data.role;
   S.lastLoad = Date.now();
-  store.set('kmt_cache', { settings: S.settings, transactions: S.tx });
+  saveWho();
 }
 
 async function reload(showSpinner) {
@@ -532,7 +533,7 @@ async function reload(showSpinner) {
     if (!S.dirty) S.draft = null;
     render();
   } catch (e) {
-    if (e.code === 'wrong_pin') { store.del('kmt_pin'); S.pin = null; render(); toast('PIN ถูกเปลี่ยน กรุณาใส่ใหม่', 'bad'); }
+    if (e.code === 'wrong_pin') { logout(); toast('PIN ถูกเปลี่ยน กรุณาใส่ใหม่', 'bad'); }
     else if (showSpinner) toast(errText(e), 'bad');
   } finally { $('#loading').classList.add('hidden'); }
 }
@@ -600,11 +601,7 @@ function toast(msg, kind) {
 
 function render() {
   const root = $('#root');
-  if (!S.pin) { root.innerHTML = lockView(); return; }
-  if (!S.settings) { root.innerHTML = '<div class="center"><div class="muted">กำลังโหลด…</div></div>'; return; }
-  if (isAdmin()) { if (S.me !== adminId()) { S.me = adminId(); store.set('kmt_me', S.me); } }
-  else if (S.me && S.me === adminId()) { S.me = null; store.del('kmt_me'); }
-  if (!S.me || !getMember(S.me)) { root.innerHTML = whoView(); return; }
+  if (!S.pin || !S.settings || !S.me || !getMember(S.me)) { root.innerHTML = S.pick ? lockView() : whoView(); return; }
   if (!S.view || (S.view !== 'all' && !getMember(S.view))) S.view = isAdmin() ? S.me : adminId();
   let body = '';
   if (S.tab === 'home') body = homeView();
@@ -613,12 +610,26 @@ function render() {
   root.innerHTML = '<div class="wrap">' + body + '</div>' + navView() + (S.tab === 'settings' && S.dirty ? '<div class="savebar"><button class="btn pri" data-act="save-settings">💾 บันทึกการตั้งค่า</button></div>' : '');
 }
 
+function whoList() {
+  const w = S.who || { members: DEFAULT_SETTINGS.members, adminMember: DEFAULT_SETTINGS.adminMember };
+  const ms = (w.members || []).map(m => ({ id: m.id, name: m.name, emoji: m.emoji }));
+  const aid = ms.some(m => m.id === w.adminMember) ? w.adminMember : (ms[0] && ms[0].id);
+  return { aid, list: ms.filter(m => m.id === aid).concat(ms.filter(m => m.id !== aid)) };
+}
+function saveWho() {
+  if (!S.settings) return;
+  S.who = { adminMember: adminId(), members: members().map(m => ({ id: m.id, name: m.name, emoji: m.emoji })) };
+  store.set('kmt_who', S.who);
+}
+
 function lockView() {
   const n = (S._pinEntry || '').length;
+  const { aid, list } = whoList();
+  const m = list.find(x => x.id === S.pick) || { name: '', emoji: '🙂' };
   return `<div class="center">
-    <img class="logo" src="icon-192.png" alt="" onerror="this.style.display='none'">
-    <div class="brand" style="font-size:1.5rem">กันแม่ถาม</div>
-    <div class="muted">ใส่ PIN</div>
+    <div style="font-size:3rem;line-height:1">${esc(m.emoji || '🙂')}</div>
+    <div class="brand" style="font-size:1.4rem;margin-top:.3rem">${esc(m.name)}</div>
+    <div class="muted">${S.pick === aid ? 'ใส่ PIN ผู้ดูแลระบบ' : 'ใส่ PIN ของบ้าน'}</div>
     ${DEMO ? '<div class="demo-banner">โหมดตัวอย่าง · PIN ผู้ดูแล 123456 · PIN พ่อแม่ 654321</div>' : ''}
     <div class="dots">${Array.from({ length: Math.max(6, n) }, (_, i) => `<i class="${i < n ? 'f' : ''}"></i>`).join('')}</div>
     <div class="keypad">
@@ -626,14 +637,17 @@ function lockView() {
       <button data-act="pin-del" aria-label="ลบ">⌫</button><button data-act="pin-key" data-k="0">0</button><button class="ok" data-act="pin-ok">ตกลง</button>
     </div>
     <div class="err" id="pin-err">${esc(S._pinErr || '')}</div>
+    <button class="linkbtn" style="max-width:340px" data-act="pin-back">← เลือกคนอื่น</button>
   </div>`;
 }
 
 function whoView() {
+  const { aid, list } = whoList();
   return `<div class="center">
-    <div class="brand" style="font-size:1.4rem">คุณคือใคร?</div>
-    <div class="muted small">เลือกครั้งเดียว เครื่องนี้จะจำไว้</div>
-    <div class="who-list">${members().filter(m => m.id !== adminId()).map(m => `<button data-act="pick-me" data-id="${esc(m.id)}"><span>${esc(m.emoji || '🙂')}</span>${esc(m.name)}</button>`).join('')}</div>
+    <img class="logo" src="icon-192.png" alt="" onerror="this.style.display='none'">
+    <div class="brand" style="font-size:1.5rem">กันแม่ถาม</div>
+    <div class="muted">ใครกำลังใช้งาน?</div>
+    <div class="who-list">${list.map(m => `<button data-act="pick-me" data-id="${esc(m.id)}" ${m.id === aid ? 'style="background:var(--brand-soft)"' : ''}><span>${esc(m.emoji || '🙂')}</span>${esc(m.name)}${m.id === aid ? ' <span class="small muted" style="font-size:.8rem;margin-left:auto">ผู้ดูแลระบบ</span>' : ''}</button>`).join('')}</div>
   </div>`;
 }
 
@@ -645,7 +659,7 @@ function navView() {
 function topBar(title, sub) {
   const me = meM();
   return `<div class="top"><div class="brand">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ''}</div>
-    <div class="right"><button class="iconbtn" data-act="refresh" aria-label="โหลดใหม่">🔄</button><button class="iconbtn" ${isAdmin() ? '' : 'data-act="who"'}>${esc(me.emoji || '🙂')} <span class="small">${esc(me.name)}</span></button></div></div>
+    <div class="right"><button class="iconbtn" data-act="refresh" aria-label="โหลดใหม่">🔄</button><button class="iconbtn" data-act="logout" aria-label="ออกจากระบบ">${esc(me.emoji || '🙂')} <span class="small">${esc(me.name)} · ออก</span></button></div></div>
     ${DEMO ? '<div class="demo-banner">โหมดตัวอย่าง — ข้อมูลเก็บในเครื่องนี้เท่านั้น</div>' : ''}`;
 }
 
@@ -749,11 +763,11 @@ function familySettingsView() {
   const fs = store.get('kmt_fs') === 'xl';
   return `${topBar('ตั้งค่า')}
     <section class="card set-sec"><h3>เครื่องนี้</h3>
-      <div class="kv"><span class="k">ใช้ในชื่อ</span><span class="v"><button class="addbtn" data-act="who">${esc(meM().emoji || '')} ${esc(meM().name)} · เปลี่ยน</button></span></div>
+      <div class="kv"><span class="k">ใช้ในชื่อ</span><span class="v">${esc(meM().emoji || '')} ${esc(meM().name)}</span></div>
       <div class="sub" style="margin-top:.7rem">ขนาดตัวอักษร</div><div class="seg"><button class="${fs ? '' : 'on'}" data-act="fs" data-v="l">ใหญ่</button><button class="${fs ? 'on' : ''}" data-act="fs" data-v="xl">ใหญ่มาก</button></div>
     </section>
     <div class="card small muted">เครื่องนี้ดูและเพิ่มรายการได้ ถ้าบันทึกผิดหรืออยากเปลี่ยนการตั้งค่า บอก${esc(adminName())}ได้เลย</div>
-    <section class="card set-sec"><button class="btn ghost full" data-act="logout">🔒 ออกจากระบบบนเครื่องนี้</button></section>`;
+    <section class="card set-sec"><button class="btn ghost full" data-act="logout">🔒 ออกจากระบบ</button></section>`;
 }
 
 function settingsView() {
@@ -793,7 +807,7 @@ function settingsView() {
       <div class="small muted" style="margin-top:.5rem">${DEMO ? 'โหมดตัวอย่าง: ข้อมูลอยู่ในเครื่องนี้เท่านั้น' : 'ข้อมูลทั้งหมดเก็บอยู่ใน Google Sheets ของเจ้าของแอป'}</div>
       ${DEMO ? '<button class="btn danger full" style="margin-top:.6rem" data-act="demo-reset">ล้างข้อมูลตัวอย่าง</button>' : ''}
     </section>
-    <section class="card set-sec"><button class="btn ghost full" data-act="logout">🔒 ออกจากระบบบนเครื่องนี้</button></section>
+    <section class="card set-sec"><button class="btn ghost full" data-act="logout">🔒 ออกจากระบบ</button></section>
     <div style="height:${S.dirty ? 4 : 1}rem"></div>`;
 }
 
@@ -920,7 +934,7 @@ async function saveForm() {
       r.items.forEach(t => { if (!S.tx.some(x => x.id === t.id)) S.tx.push(t); });
     }
     if (f.owner === S.me) store.set('kmt_lastacc', f.account);
-    store.set('kmt_cache', { settings: S.settings, transactions: S.tx });
+    saveWho();
     learnPairs([item]);
     closeModal(); render(); toast('บันทึกแล้ว ✓'); afterSaveBudgetCheck(prev);
   } catch (e) {
@@ -934,7 +948,7 @@ async function deleteTx() {
   try {
     await api('remove', { id: f.id });
     S.tx = S.tx.filter(t => t.id !== f.id);
-    store.set('kmt_cache', { settings: S.settings, transactions: S.tx });
+    saveWho();
     closeModal(); render(); toast('ลบแล้ว');
   } catch (e) { toast(errText(e), 'bad'); }
 }
@@ -954,13 +968,24 @@ function exportCsv() {
 }
 
 /* =================== การกด / พิมพ์ =================== */
+function logout() {
+  S.pin = null; S.me = null; S.role = null; S.pick = null; S.settings = null; S.tx = []; S.slips = {};
+  S.draft = null; S.dirty = false; S.tab = 'home'; S.view = null; S._pinEntry = ''; S._pinErr = '';
+  $('#modal').innerHTML = ''; S.form = null; render();
+}
+
 async function submitPin() {
   const pin = S._pinEntry || '';
   if (pin.length < 4) { S._pinErr = 'PIN ต้องมีอย่างน้อย 4 หลัก'; render(); return; }
   S._pinErr = 'กำลังตรวจสอบ…'; render();
   try {
     const data = await api('load', {}, pin);
-    S.pin = pin; store.set('kmt_pin', pin); S._pinEntry = ''; S._pinErr = '';
+    const role = data.role || 'admin';
+    const aid = (data.settings && data.settings.adminMember) || whoList().aid;
+    const wantAdmin = S.pick === aid;
+    if (wantAdmin !== (role === 'admin')) { S._pinEntry = ''; S._pinErr = 'PIN ไม่ถูกต้อง'; render(); return; }
+    S.pin = pin; S.role = role; S.me = S.pick; S.pick = null; S._pinEntry = ''; S._pinErr = '';
+    S.view = role === 'admin' ? S.me : aid;
     applyData(data); render();
   } catch (e) { S._pinEntry = ''; S._pinErr = errText(e); render(); }
 }
@@ -973,8 +998,8 @@ document.addEventListener('click', async e => {
     case 'pin-key': if ((S._pinEntry || '').length < 12) { S._pinEntry = (S._pinEntry || '') + el.dataset.k; S._pinErr = ''; render(); } break;
     case 'pin-del': S._pinEntry = (S._pinEntry || '').slice(0, -1); render(); break;
     case 'pin-ok': submitPin(); break;
-    case 'pick-me': S.me = el.dataset.id; S.view = adminId(); store.set('kmt_me', S.me); render(); break;
-    case 'who': if (isAdmin()) break; if (S.dirty) { toast('บันทึกการตั้งค่าก่อนนะ', 'bad'); break; } S.me = null; store.del('kmt_me'); render(); break;
+    case 'pin-back': S.pick = null; S._pinEntry = ''; S._pinErr = ''; render(); break;
+    case 'pick-me': S.pick = el.dataset.id; S._pinEntry = ''; S._pinErr = ''; render(); break;
     case 'tab': if (S.tab === 'settings' && el.dataset.tab !== 'settings' && S.dirty) { toast('ยังไม่ได้บันทึกการตั้งค่า — กด 💾 ก่อน', 'bad'); break; } S.tab = el.dataset.tab; if (S.tab !== 'settings') S.draft = null; render(); window.scrollTo(0, 0); break;
     case 'view': S.view = el.dataset.id; render(); break;
     case 'unit': S.unit = el.dataset.u; S.anchor = todayStr(); render(); break;
@@ -1020,13 +1045,13 @@ document.addEventListener('click', async e => {
       d.members.forEach(m => { m.name = (m.name || '').trim() || 'ไม่มีชื่อ'; m.accounts.forEach(a => { a.name = (a.name || '').trim() || 'บัญชี'; a.opening = Number(a.opening) || 0; }); m.budget = m.budget || {}; ['week', 'month'].forEach(k => m.budget[k] = Math.max(0, Number(m.budget[k]) || 0)); m.budget.warnPct = Math.min(100, Math.max(1, Number(m.budget.warnPct) || 80)); });
       ['expense', 'income'].forEach(t => d.categories[t].forEach(c => c.name = (c.name || '').trim() || 'ไม่มีชื่อ'));
       d.learned = S.settings.learned; d.adminMember = adminId();
-      try { await api('saveSettings', { settings: d }); S.settings = deepCopy(d); S.draft = null; S.dirty = false; store.set('kmt_cache', { settings: S.settings, transactions: S.tx }); render(); toast('บันทึกการตั้งค่าแล้ว ✓'); }
+      try { await api('saveSettings', { settings: d }); S.settings = deepCopy(d); S.draft = null; S.dirty = false; saveWho(); render(); toast('บันทึกการตั้งค่าแล้ว ✓'); }
       catch (err) { toast(errText(err), 'bad'); el.disabled = false; el.textContent = '💾 บันทึกการตั้งค่า'; }
       break;
     }
     case 'export': exportCsv(); break;
     case 'demo-reset': store.del('kmt_demo'); reload(true); toast('รีเซ็ตข้อมูลตัวอย่างแล้ว'); break;
-    case 'logout': store.del('kmt_pin'); store.del('kmt_me'); store.del('kmt_role'); S.role = null; store.del('kmt_cache'); S.pin = null; S.me = null; S.settings = null; S.tx = []; S.draft = null; S.dirty = false; S.tab = 'home'; render(); break;
+    case 'logout': if (S.dirty && !el.dataset.armed) { el.dataset.armed = '1'; toast('ยังไม่ได้บันทึกการตั้งค่า — กดออกอีกครั้งเพื่อออกโดยไม่บันทึก', 'bad'); break; } logout(); break;
   }
 });
 
@@ -1048,21 +1073,25 @@ document.addEventListener('change', async e => {
   } else if (t.tagName === 'SELECT' && t.dataset.s && S.draft) { setPath(S.draft, t.dataset.s, t.value); markDirty(); }
 });
 document.addEventListener('keydown', e => {
-  if (!S.pin && !$('#modal').innerHTML) {
+  if (!S.pin && S.pick && !$('#modal').innerHTML) {
     if (/^\d$/.test(e.key)) { S._pinEntry = (S._pinEntry || '') + e.key; S._pinErr = ''; render(); }
     else if (e.key === 'Backspace') { S._pinEntry = (S._pinEntry || '').slice(0, -1); render(); }
     else if (e.key === 'Enter') submitPin();
   } else if (e.key === 'Escape' && $('#modal').innerHTML) closeModal();
 });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.pin && Date.now() - S.lastLoad > 30000 && !S.dirty) reload(false); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { S.hiddenAt = Date.now(); return; }
+  if (S.pin && S.hiddenAt && Date.now() - S.hiddenAt > 5 * 60000 && !S.dirty) { logout(); toast('ล็อกอัตโนมัติ กรุณาใส่ PIN อีกครั้ง'); return; }
+  if (S.pin && Date.now() - S.lastLoad > 30000 && !S.dirty) reload(false);
+});
 window.addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
 
 /* =================== เริ่มต้น =================== */
 (function start() {
-  const cache = store.get('kmt_cache');
-  if (S.pin && cache) { S.settings = cache.settings; S.tx = cache.transactions || []; }
+  ['kmt_pin', 'kmt_me', 'kmt_role', 'kmt_cache'].forEach(k => store.del(k)); // ไม่จำ PIN และไม่เก็บข้อมูลไว้ในเครื่อง
+  S.who = store.get('kmt_who', null);
   render();
-  if (S.pin) reload(!cache);
+  api('who', {}, '').then(d => { if (d && d.members) { S.who = d; store.set('kmt_who', d); if (!S.pin) render(); } }).catch(() => {});
 })();
 </script>
 </body>
