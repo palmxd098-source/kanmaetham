@@ -96,6 +96,7 @@ h3{font-size:1rem;margin:0 0 .5rem}
 .mic-big .ico{font-size:1.6rem}
 .btn{min-height:3.4rem;border-radius:16px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:.4rem;padding:0 1rem}
 .btn.full{width:100%}
+.btn.big{min-height:4.4rem;font-size:1.15rem}
 .btn.out{background:var(--out-soft);color:var(--out)}
 .btn.in{background:var(--in-soft);color:var(--in)}
 .btn.pri{background:var(--brand);color:#fff}
@@ -278,6 +279,7 @@ const DEFAULT_SETTINGS = {
       { id: 'i_extra', name: 'รายได้เสริม', emoji: '✨' }, { id: 'i_other', name: 'อื่นๆ', emoji: '💰' }
     ]
   },
+  adminMember: 'm_me',
   learned: {}
 };
 
@@ -422,13 +424,14 @@ class ApiError extends Error { constructor(code) { super(code); this.code = code
 const ERR_TH = {
   wrong_pin: 'PIN ไม่ถูกต้อง', locked: 'ใส่ PIN ผิดหลายครั้ง ระบบล็อกไว้ 10 นาที',
   not_owner: 'แก้ไขได้เฉพาะรายการของตัวเองเท่านั้น', network: 'เชื่อมต่อไม่ได้ ลองตรวจอินเทอร์เน็ตแล้วลองใหม่',
-  not_setup: 'ระบบหลังบ้านยังไม่ได้ติดตั้ง (ต้องกด Run setup ใน Apps Script)', bad_amount: 'จำนวนเงินไม่ถูกต้อง',
+  not_setup: 'ระบบหลังบ้านยังไม่ได้ติดตั้ง (ต้องกด Run setup ใน Apps Script)', admin_only: 'แก้ไข ลบ และตั้งค่าได้เฉพาะผู้ดูแลเท่านั้น',
+  pins_same: 'ADMIN_PIN กับ FAMILY_PIN ใน Apps Script ซ้ำกัน ต้องตั้งให้ต่างกัน', bad_amount: 'จำนวนเงินไม่ถูกต้อง',
   slip_too_large: 'รูปสลิปใหญ่เกินไป', not_found: 'ไม่พบรายการนี้แล้ว อาจถูกลบไปแล้ว'
 };
 const errText = e => ERR_TH[e && e.code] || ERR_TH[e && e.message] || ('เกิดข้อผิดพลาด: ' + ((e && (e.code || e.message)) || ''));
 
 const Demo = {
-  PIN: '123456',
+  PIN: '123456', FAMILY_PIN: '654321',
   db() {
     let d = store.get('kmt_demo');
     if (!d) { d = this.seed(); store.set('kmt_demo', d); }
@@ -454,11 +457,13 @@ const Demo = {
   },
   async call(action, p) {
     await sleep(200);
-    if (String(p.pin) !== this.PIN) throw new ApiError('wrong_pin');
+    const role = String(p.pin) === this.PIN ? 'admin' : String(p.pin) === this.FAMILY_PIN ? 'family' : null;
+    if (!role) throw new ApiError('wrong_pin');
+    if (['update', 'remove', 'saveSettings'].includes(action) && role !== 'admin') throw new ApiError('admin_only');
     const d = this.db();
     const save = () => store.set('kmt_demo', d);
     switch (action) {
-      case 'load': return { settings: d.settings, transactions: d.tx.filter(t => !t.deleted) };
+      case 'load': return { settings: d.settings, transactions: d.tx.filter(t => !t.deleted), role };
       case 'addMany': {
         const out = p.items.map(it => {
           const ex = d.tx.find(t => t.id === it.id);
@@ -472,7 +477,6 @@ const Demo = {
       case 'update': {
         const t = d.tx.find(x => x.id === p.item.id);
         if (!t) throw new ApiError('not_found');
-        if (t.owner !== p.member) throw new ApiError('not_owner');
         const slipId = p.item.removeSlip ? '' : t.slipId;
         Object.assign(t, p.item, { owner: t.owner, slipId });
         if (p.item.slip) { const sid = uid('s'); store.set('kmt_slip_' + sid, p.item.slip); t.slipId = sid; }
@@ -480,7 +484,6 @@ const Demo = {
       }
       case 'remove': {
         const t = d.tx.find(x => x.id === p.id);
-        if (t && t.owner !== p.member) throw new ApiError('not_owner');
         if (t) t.deleted = true; save(); return { id: p.id };
       }
       case 'saveSettings': d.settings = p.settings; save(); return { settings: p.settings };
@@ -506,7 +509,7 @@ async function api(action, payload = {}, pinOverride) {
 
 /* =================== สถานะแอป =================== */
 const S = {
-  pin: store.get('kmt_pin', null), me: store.get('kmt_me', null), view: null,
+  pin: store.get('kmt_pin', null), me: store.get('kmt_me', null), role: store.get('kmt_role', null), view: null,
   settings: null, tx: [], tab: 'home', unit: 'month', anchor: todayStr(),
   lastLoad: 0, draft: null, dirty: false, form: null, voice: null, slips: {}
 };
@@ -516,6 +519,7 @@ function applyData(data) {
   S.settings = data.settings || deepCopy(DEFAULT_SETTINGS);
   S.settings.learned = S.settings.learned || {};
   S.tx = data.transactions || [];
+  if (data.role) { S.role = data.role; store.set('kmt_role', S.role); }
   S.lastLoad = Date.now();
   store.set('kmt_cache', { settings: S.settings, transactions: S.tx });
 }
@@ -535,6 +539,9 @@ async function reload(showSpinner) {
 
 /* =================== ข้อมูลช่วยคำนวณ =================== */
 const members = () => (S.settings ? S.settings.members : []);
+const isAdmin = () => S.role === 'admin';
+const adminId = () => { const ms = members(); const id = S.settings && S.settings.adminMember; return ms.some(m => m.id === id) ? id : (ms[0] ? ms[0].id : null); };
+const adminName = () => { const m = getMember(adminId()); return m ? m.name : 'ผู้ดูแล'; };
 const getMember = id => members().find(m => m.id === id);
 const meM = () => getMember(S.me);
 function findAccount(id) { for (const m of members()) { const a = m.accounts.find(x => x.id === id); if (a) return Object.assign({ owner: m.id }, a); } return null; }
@@ -595,8 +602,10 @@ function render() {
   const root = $('#root');
   if (!S.pin) { root.innerHTML = lockView(); return; }
   if (!S.settings) { root.innerHTML = '<div class="center"><div class="muted">กำลังโหลด…</div></div>'; return; }
+  if (isAdmin()) { if (S.me !== adminId()) { S.me = adminId(); store.set('kmt_me', S.me); } }
+  else if (S.me && S.me === adminId()) { S.me = null; store.del('kmt_me'); }
   if (!S.me || !getMember(S.me)) { root.innerHTML = whoView(); return; }
-  if (!S.view || (S.view !== 'all' && !getMember(S.view))) S.view = S.me;
+  if (!S.view || (S.view !== 'all' && !getMember(S.view))) S.view = isAdmin() ? S.me : adminId();
   let body = '';
   if (S.tab === 'home') body = homeView();
   else if (S.tab === 'summary') body = summaryView();
@@ -609,8 +618,8 @@ function lockView() {
   return `<div class="center">
     <img class="logo" src="icon-192.png" alt="" onerror="this.style.display='none'">
     <div class="brand" style="font-size:1.5rem">กันแม่ถาม</div>
-    <div class="muted">ใส่ PIN ของบ้าน</div>
-    ${DEMO ? '<div class="demo-banner">โหมดตัวอย่าง · PIN คือ 123456</div>' : ''}
+    <div class="muted">ใส่ PIN</div>
+    ${DEMO ? '<div class="demo-banner">โหมดตัวอย่าง · PIN ผู้ดูแล 123456 · PIN พ่อแม่ 654321</div>' : ''}
     <div class="dots">${Array.from({ length: Math.max(6, n) }, (_, i) => `<i class="${i < n ? 'f' : ''}"></i>`).join('')}</div>
     <div class="keypad">
       ${[1,2,3,4,5,6,7,8,9].map(k => `<button data-act="pin-key" data-k="${k}">${k}</button>`).join('')}
@@ -624,7 +633,7 @@ function whoView() {
   return `<div class="center">
     <div class="brand" style="font-size:1.4rem">คุณคือใคร?</div>
     <div class="muted small">เลือกครั้งเดียว เครื่องนี้จะจำไว้</div>
-    <div class="who-list">${members().map(m => `<button data-act="pick-me" data-id="${esc(m.id)}"><span>${esc(m.emoji || '🙂')}</span>${esc(m.name)}</button>`).join('')}</div>
+    <div class="who-list">${members().filter(m => m.id !== adminId()).map(m => `<button data-act="pick-me" data-id="${esc(m.id)}"><span>${esc(m.emoji || '🙂')}</span>${esc(m.name)}</button>`).join('')}</div>
   </div>`;
 }
 
@@ -636,7 +645,7 @@ function navView() {
 function topBar(title, sub) {
   const me = meM();
   return `<div class="top"><div class="brand">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ''}</div>
-    <div class="right"><button class="iconbtn" data-act="refresh" aria-label="โหลดใหม่">🔄</button><button class="iconbtn" data-act="who">${esc(me.emoji || '🙂')} <span class="small">${esc(me.name)}</span></button></div></div>
+    <div class="right"><button class="iconbtn" data-act="refresh" aria-label="โหลดใหม่">🔄</button><button class="iconbtn" ${isAdmin() ? '' : 'data-act="who"'}>${esc(me.emoji || '🙂')} <span class="small">${esc(me.name)}</span></button></div></div>
     ${DEMO ? '<div class="demo-banner">โหมดตัวอย่าง — ข้อมูลเก็บในเครื่องนี้เท่านั้น</div>' : ''}`;
 }
 
@@ -661,7 +670,7 @@ function txRow(t, showOwner) {
   const sign = t.type === 'income' ? '+' : '−';
   const meta = [c.name, acc ? acc.name : '', t.time, showOwner && owner ? owner.name : ''].filter(Boolean).join(' · ');
   return `<button class="tx" data-act="open-tx" data-id="${esc(t.id)}"><span class="em">${esc(c.emoji || '•')}</span>
-    <span class="mid"><div class="t1">${esc(t.desc || c.name)}${t.slipId ? ' 📎' : ''}</div><div class="t2">${esc(meta)}${t.owner === S.me ? ' <span class="edit">· ✏️ แก้ไข</span>' : ''}</div></span>
+    <span class="mid"><div class="t1">${esc(t.desc || c.name)}${t.slipId ? ' 📎' : ''}</div><div class="t2">${esc(meta)}${isAdmin() ? ' <span class="edit">· ✏️ แก้ไข</span>' : ''}</div></span>
     <span class="amt num ${t.type === 'income' ? 'in' : 'out'}">${sign}${fmt(t.amount)}</span></button>`;
 }
 
@@ -682,11 +691,10 @@ function homeView() {
       <div class="net">${month.net >= 0 ? 'เหลือ' : 'ใช้เกินรายรับ'} <b class="num ${month.net >= 0 ? 'in' : 'out'}">${fmt(Math.abs(month.net))}</b> บาท</div>
     </section>
     ${v !== 'all' ? budgetCards(v) : ''}
-    <button class="mic-big" data-act="voice"><span class="ico">🎤</span> กดแล้วพูดบันทึก</button>
-    <div class="two" style="margin-bottom:.4rem"><button class="btn out" data-act="add" data-type="expense">− รายจ่าย</button><button class="btn in" data-act="add" data-type="income">+ รายรับ</button></div>
+    <div class="two" style="margin-bottom:.4rem;margin-top:.2rem"><button class="btn out big" data-act="add" data-type="expense">− รายจ่าย</button><button class="btn in" data-act="add" data-type="income">+ รายรับ</button></div>
     <div class="who-for">บันทึกในชื่อ ${esc(meM().emoji || '')} ${esc(meM().name)}</div>
-    <section class="card"><h3>รายการล่าสุด <span class="muted small" style="font-weight:400">· แตะรายการเพื่อแก้ไข/ลบ</span></h3>
-      ${recent.length ? recent.map(t => txRow(t, v === 'all')).join('') : '<div class="empty">ยังไม่มีรายการ<br>ลองกด 🎤 แล้วพูดว่า "กาแฟ 50 ข้าวเที่ยง 70"</div>'}
+    <section class="card"><h3>รายการล่าสุด${isAdmin() ? ' <span class="muted small" style="font-weight:400">· แตะรายการเพื่อแก้ไข/ลบ</span>' : ''}</h3>
+      ${recent.length ? recent.map(t => txRow(t, v === 'all')).join('') : '<div class="empty">ยังไม่มีรายการ<br>กด − รายจ่าย หรือ + รายรับ เพื่อเริ่มบันทึก</div>'}
       ${recent.length ? '<button class="linkbtn" data-act="tab" data-tab="summary">ดูทั้งหมด ›</button>' : ''}
     </section>`;
 }
@@ -737,14 +745,26 @@ function summaryView() {
 }
 
 /* ----- ตั้งค่า ----- */
+function familySettingsView() {
+  const fs = store.get('kmt_fs') === 'xl';
+  return `${topBar('ตั้งค่า')}
+    <section class="card set-sec"><h3>เครื่องนี้</h3>
+      <div class="kv"><span class="k">ใช้ในชื่อ</span><span class="v"><button class="addbtn" data-act="who">${esc(meM().emoji || '')} ${esc(meM().name)} · เปลี่ยน</button></span></div>
+      <div class="sub" style="margin-top:.7rem">ขนาดตัวอักษร</div><div class="seg"><button class="${fs ? '' : 'on'}" data-act="fs" data-v="l">ใหญ่</button><button class="${fs ? 'on' : ''}" data-act="fs" data-v="xl">ใหญ่มาก</button></div>
+    </section>
+    <div class="card small muted">เครื่องนี้ดูและเพิ่มรายการได้ ถ้าบันทึกผิดหรืออยากเปลี่ยนการตั้งค่า บอก${esc(adminName())}ได้เลย</div>
+    <section class="card set-sec"><button class="btn ghost full" data-act="logout">🔒 ออกจากระบบบนเครื่องนี้</button></section>`;
+}
+
 function settingsView() {
+  if (!isAdmin()) return familySettingsView();
   if (!S.draft) { S.draft = deepCopy(S.settings); S.dirty = false; }
   const d = S.draft;
   const delBtn = (act, attrs, label) => `<button class="del" data-act="${act}" ${attrs}>${label || 'ลบ'}</button>`;
   const fs = store.get('kmt_fs') === 'xl';
   return `${topBar('ตั้งค่า')}
     <section class="card set-sec"><h3>เครื่องนี้</h3>
-      <div class="kv"><span class="k">ใช้ในชื่อ</span><span class="v"><button class="addbtn" data-act="who">${esc(meM().emoji || '')} ${esc(meM().name)} · เปลี่ยน</button></span></div>
+      <div class="kv"><span class="k">ใช้ในชื่อ</span><span class="v">${esc(meM().emoji || '')} ${esc(meM().name)} (ผู้ดูแล)</span></div>
       <div class="sub" style="margin-top:.7rem">ขนาดตัวอักษร</div><div class="seg"><button class="${fs ? '' : 'on'}" data-act="fs" data-v="l">ใหญ่</button><button class="${fs ? 'on' : ''}" data-act="fs" data-v="xl">ใหญ่มาก</button></div>
     </section>
 
@@ -786,6 +806,7 @@ function markDirty() { if (!S.dirty) { S.dirty = true; render(); } }
 
 /* ----- ฟอร์มเพิ่ม/แก้ไข ----- */
 function myAccounts() { return (meM() && meM().accounts) || []; }
+function ownerAccounts(id) { const m = getMember(id); return (m && m.accounts) || []; }
 function defaultAccount(hint) {
   const accs = myAccounts();
   if (hint) { const a = accs.find(x => x.kind === hint); if (a) return a.id; }
@@ -795,8 +816,8 @@ function defaultAccount(hint) {
 
 function openForm(type, tx) {
   const now = new Date();
-  S.form = tx ? { mode: 'edit', id: tx.id, type: tx.type, amount: String(tx.amount), desc: tx.desc || '', category: tx.category, account: tx.account, date: tx.date, time: tx.time || '', note: tx.note || '', slip: null, slipId: tx.slipId || '', removeSlip: false }
-    : { mode: 'add', type, amount: '', desc: '', category: S.settings.categories[type][0] ? S.settings.categories[type][0].id : '', account: defaultAccount(), date: ymd(now), time: hm(now), note: '', slip: null, slipId: '', removeSlip: false };
+  S.form = tx ? { mode: 'edit', owner: tx.owner, id: tx.id, type: tx.type, amount: String(tx.amount), desc: tx.desc || '', category: tx.category, account: tx.account, date: tx.date, time: tx.time || '', note: tx.note || '', slip: null, slipId: tx.slipId || '', removeSlip: false }
+    : { mode: 'add', owner: S.me, type, amount: '', desc: '', category: S.settings.categories[type][0] ? S.settings.categories[type][0].id : '', account: defaultAccount(), date: ymd(now), time: hm(now), note: '', slip: null, slipId: '', removeSlip: false };
   S.form.autoCat = !tx;
   renderForm();
 }
@@ -804,14 +825,14 @@ function openForm(type, tx) {
 function renderForm() {
   const f = S.form; if (!f) return;
   const cats = S.settings.categories[f.type];
-  const accs = myAccounts();
+  const accs = ownerAccounts(f.owner);
   const slipPrev = f.slip ? `<div class="slip-prev"><img src="data:${esc(f.slip.mime)};base64,${f.slip.data}" alt="สลิป"><button class="addbtn" data-act="slip-remove">ลบรูป</button></div>`
     : (f.slipId && !f.removeSlip ? `<div class="slip-prev"><button class="addbtn" data-act="slip-view" data-id="${esc(f.slipId)}">📎 ดูรูปที่แนบไว้</button><button class="addbtn" style="color:var(--danger)" data-act="slip-remove">ลบรูป</button></div>` : '');
   $('#modal').innerHTML = `<div class="overlay" data-act="close-bg"><div class="sheet" role="dialog">
-    <div class="sheet-head"><h2>${f.mode === 'edit' ? 'แก้ไขรายการ' : 'เพิ่มรายการ'}</h2><button class="close" data-act="close" aria-label="ปิด">✕</button></div>
+    <div class="sheet-head"><h2>${f.mode === 'edit' ? 'แก้ไขรายการ' : 'เพิ่มรายการ'}${f.owner !== S.me && getMember(f.owner) ? ' <span class="muted small">ของ' + esc(getMember(f.owner).name) + '</span>' : ''}</h2><button class="close" data-act="close" aria-label="ปิด">✕</button></div>
     <div class="seg type" style="margin-bottom:.85rem"><button class="${f.type === 'expense' ? 'on exp' : ''}" data-act="ftype" data-v="expense">รายจ่าย</button><button class="${f.type === 'income' ? 'on inc' : ''}" data-act="ftype" data-v="income">รายรับ</button></div>
     <div class="field"><label>จำนวนเงิน (บาท)</label><input class="amount-in num ${f.type === 'income' ? 'in' : 'out'}" id="f-amount" inputmode="decimal" placeholder="0" data-f="amount" value="${esc(f.amount)}"></div>
-    <div class="field"><label>รายละเอียด</label><div class="with-mic"><input id="f-desc" data-f="desc" placeholder="${f.type === 'expense' ? 'เช่น ข้าวมันไก่' : 'เช่น แม่โอนให้'}" value="${esc(f.desc)}"><button data-act="form-mic" id="f-mic" aria-label="พูด">🎤</button></div></div>
+    <div class="field"><label>รายละเอียด</label><input id="f-desc" data-f="desc" placeholder="${f.type === 'expense' ? 'เช่น ข้าวมันไก่' : 'เช่น แม่โอนให้'}" value="${esc(f.desc)}"></div>
     <div class="field"><label>หมวด</label><div class="chips" style="flex-wrap:wrap">${cats.map(c => `<button class="chip sm ${f.category === c.id ? 'on' : ''}" data-act="fcat" data-id="${esc(c.id)}">${esc((c.emoji || '') + ' ' + c.name)}</button>`).join('')}</div></div>
     <div class="field"><label>${f.type === 'expense' ? 'จ่ายด้วย' : 'เข้าบัญชี'}</label><div class="chips" style="flex-wrap:wrap">${accs.map(a => `<button class="chip sm ${f.account === a.id ? 'on' : ''}" data-act="facc" data-id="${esc(a.id)}">${a.kind === 'cash' ? '💵' : '🏦'} ${esc(a.name)}</button>`).join('')}</div></div>
     <div class="grid2"><div class="field"><label>วันที่</label><input type="date" data-f="date" value="${esc(f.date)}"></div><div class="field"><label>เวลา</label><input type="time" data-f="time" value="${esc(f.time)}"></div></div>
@@ -824,11 +845,11 @@ function renderForm() {
 
 function openTxDetail(id) {
   const t = S.tx.find(x => x.id === id); if (!t) return;
-  if (t.owner === S.me) { openForm(t.type, t); return; }
+  if (isAdmin()) { openForm(t.type, t); return; }
   const c = findCat(t.type, t.category), acc = findAccount(t.account), owner = getMember(t.owner);
   $('#modal').innerHTML = `<div class="overlay" data-act="close-bg"><div class="sheet" role="dialog">
     <div class="sheet-head"><h2>${esc(c.emoji || '')} ${esc(t.desc || c.name)}</h2><button class="close" data-act="close" aria-label="ปิด">✕</button></div>
-    <div class="readonly-note">รายการของ${esc(owner ? owner.name : 'คนอื่น')} — แก้ไขหรือลบได้เฉพาะเจ้าของ</div>
+    <div class="readonly-note">รายการของ${esc(owner ? owner.name : 'คนอื่น')} — ถ้าบันทึกผิด บอก${esc(adminName())}ให้แก้ไขหรือลบให้นะ</div>
     <section class="card">
       <div class="kv"><span class="k">จำนวนเงิน</span><span class="v num ${t.type === 'income' ? 'in' : 'out'}" style="font-size:1.3rem">${t.type === 'income' ? '+' : '−'}${fmt(t.amount)} บาท</span></div>
       <div class="kv"><span class="k">ประเภท</span><span class="v">${t.type === 'income' ? 'รายรับ' : 'รายจ่าย'}</span></div>
@@ -841,7 +862,7 @@ function openTxDetail(id) {
   </div></div>`;
 }
 
-function closeModal() { stopListening(); S.form = null; S.voice = null; $('#modal').innerHTML = ''; }
+function closeModal() { S.form = null; $('#modal').innerHTML = ''; }
 
 async function compressImage(file) {
   const url = URL.createObjectURL(file);
@@ -884,7 +905,7 @@ async function saveForm() {
   const f = S.form;
   const amount = parseFloat(String(f.amount).replace(/,/g, ''));
   if (!(amount > 0)) { toast('ใส่จำนวนเงินก่อนนะ', 'bad'); $('#f-amount') && $('#f-amount').focus(); return; }
-  if (!f.account) { toast('ยังไม่มีบัญชี ไปเพิ่มที่หน้าตั้งค่าก่อน', 'bad'); return; }
+  if (!f.account) { toast(isAdmin() ? 'ยังไม่มีบัญชี ไปเพิ่มที่หน้าตั้งค่าก่อน' : 'ยังไม่มีบัญชี บอก' + adminName() + 'ให้เพิ่มบัญชีให้ก่อนนะ', 'bad'); return; }
   const item = { id: f.id || uid('t'), type: f.type, amount, desc: f.desc.trim(), category: f.category, account: f.account, date: f.date || todayStr(), time: f.time, note: f.note.trim() };
   if (f.slip) item.slip = f.slip;
   if (f.removeSlip && !f.slip) item.removeSlip = true;
@@ -892,13 +913,13 @@ async function saveForm() {
   const prev = levelsNow();
   try {
     if (f.mode === 'edit') {
-      const r = await api('update', { member: S.me, item });
+      const r = await api('update', { item });
       S.tx = S.tx.map(t => t.id === r.item.id ? r.item : t);
     } else {
       const r = await api('addMany', { member: S.me, items: [item] });
       r.items.forEach(t => { if (!S.tx.some(x => x.id === t.id)) S.tx.push(t); });
     }
-    store.set('kmt_lastacc', f.account);
+    if (f.owner === S.me) store.set('kmt_lastacc', f.account);
     store.set('kmt_cache', { settings: S.settings, transactions: S.tx });
     learnPairs([item]);
     closeModal(); render(); toast('บันทึกแล้ว ✓'); afterSaveBudgetCheck(prev);
@@ -911,140 +932,11 @@ async function deleteTx() {
   const f = S.form, btn = document.querySelector('[data-act="tx-delete"]');
   if (btn && !btn.dataset.armed) { btn.dataset.armed = '1'; btn.textContent = 'กดอีกครั้งเพื่อลบ'; setTimeout(() => { if (btn) { delete btn.dataset.armed; btn.textContent = 'ลบ'; } }, 3500); return; }
   try {
-    await api('remove', { member: S.me, id: f.id });
+    await api('remove', { id: f.id });
     S.tx = S.tx.filter(t => t.id !== f.id);
     store.set('kmt_cache', { settings: S.settings, transactions: S.tx });
     closeModal(); render(); toast('ลบแล้ว');
   } catch (e) { toast(errText(e), 'bad'); }
-}
-
-/* ----- เสียง ----- */
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null;
-function stopListening() { if (rec) { try { rec.onend = null; rec.stop(); } catch (e) {} rec = null; } }
-function mergeFinal(acc, t) {
-  t = t.trim(); const a = acc.trim();
-  if (!a) return t; if (!t) return a;
-  if (t.startsWith(a)) return t;   // Android บางรุ่นส่งข้อความซ้ำสะสม
-  if (a.endsWith(t)) return a;
-  return a + ' ' + t;
-}
-function listen({ onText, onEnd, onError, base }) {
-  stopListening();
-  rec = new SR(); rec.lang = 'th-TH'; rec.interimResults = true; rec.continuous = true; rec.maxAlternatives = 1;
-  const prefix = base ? base.trim() + ' ' : '';
-  let lastText = base || '';
-  rec.onresult = e => {
-    let fin = '', interim = '';
-    for (let i = 0; i < e.results.length; i++) { const r = e.results[i]; if (r.isFinal) fin = mergeFinal(fin, r[0].transcript); else interim += r[0].transcript; }
-    lastText = (prefix + fin + ' ' + interim).replace(/\s+/g, ' ').trim();
-    onText(lastText);
-  };
-  rec.onerror = e => { onError && onError(e.error); };
-  rec.onend = () => { rec = null; onEnd && onEnd(lastText); };
-  try { rec.start(); } catch (e) { onError && onError('start'); }
-}
-const MIC_ERR = { 'not-allowed': 'ไม่ได้รับอนุญาตให้ใช้ไมค์ — ใช้ปุ่มไมค์บนแป้นพิมพ์แทนได้', 'service-not-allowed': 'เบราว์เซอร์นี้ไม่ให้ใช้ไมค์ — ใช้ปุ่มไมค์บนแป้นพิมพ์แทนได้', 'no-speech': 'ไม่ได้ยินเสียง ลองกดแล้วพูดใหม่อีกครั้ง', 'network': 'ต้องต่ออินเทอร์เน็ตเพื่อแปลงเสียง', 'audio-capture': 'หาไมค์ไม่เจอ' };
-
-function openVoice() {
-  S.voice = { phase: 'listen', text: '', listening: false, items: [], account: defaultAccount(), date: todayStr(), msg: '' };
-  renderVoice();
-  if (SR) startVoice();
-}
-function startVoice() {
-  const v = S.voice; v.listening = true; v.msg = ''; v.phase = 'listen'; renderVoice();
-  listen({
-    base: v.text,
-    onText: t => { v.text = t; const el = $('#v-text'); if (el) el.value = t; },
-    onError: err => { v.msg = MIC_ERR[err] || ''; if (err === 'not-allowed' || err === 'service-not-allowed') v.noMic = true; },
-    onEnd: () => { if (!S.voice) return; v.listening = false; if (v.text.trim()) parseVoice(); else renderVoice(); }
-  });
-}
-function parseVoice() {
-  const v = S.voice;
-  const items = Parser.parse(v.text, S.settings.categories, S.settings.learned);
-  v.items = items.map(it => ({ type: it.type, desc: it.desc, amount: it.amount ? String(it.amount) : '', category: it.category, hint: it.accountHint }));
-  const hint = items.find(it => it.accountHint);
-  if (hint) v.account = defaultAccount(hint.accountHint);
-  v.phase = v.items.length ? 'review' : 'listen';
-  if (!v.items.length) v.msg = 'ยังแยกรายการไม่ได้ ลองพูดแบบ "ค่าข้าว 60 บาท"';
-  renderVoice();
-}
-
-function renderVoice() {
-  const v = S.voice; if (!v) return;
-  const canMic = SR && !v.noMic;
-  const catOpts = (type, sel) => S.settings.categories[type].map(c => `<option value="${esc(c.id)}" ${c.id === sel ? 'selected' : ''}>${esc((c.emoji || '') + ' ' + c.name)}</option>`).join('');
-  const total = v.items.reduce((s, it) => s + (it.type === 'expense' ? 1 : 0) * (parseFloat(it.amount) || 0), 0);
-  $('#modal').innerHTML = `<div class="overlay" data-act="close-bg"><div class="sheet" role="dialog">
-    <div class="sheet-head"><h2>🎤 พูดบันทึก</h2><button class="close" data-act="close" aria-label="ปิด">✕</button></div>
-    ${canMic ? `<button class="mic-round ${v.listening ? 'rec' : ''} ${v.phase === 'review' && !v.listening ? 'small' : ''}" data-act="v-mic" aria-label="ไมค์">${v.listening ? '■' : '🎤'}</button>
-      <div class="vstatus">${v.listening ? 'กำลังฟัง… พูดได้เลย แล้วกดปุ่มแดงเมื่อพูดจบ' : (v.phase === 'review' ? 'กดไมค์อีกครั้งเพื่อพูดเพิ่ม' : 'แตะไมค์แล้วพูดได้เลย')}</div>`
-    : `<div class="vstatus">แตะช่องด้านล่าง แล้วกดปุ่ม 🎤 บนแป้นพิมพ์มือถือ</div>`}
-    <div class="vhint">ตัวอย่าง: "กาแฟ 50 ข้าวเที่ยง 70 ค่ารถ 40" หรือ "แม่โอนให้ 6000"</div>
-    ${v.msg ? `<div class="readonly-note">${esc(v.msg)}</div>` : ''}
-    <div class="field"><label>ข้อความที่ได้ยิน (แก้ได้)</label><textarea id="v-text" rows="2" placeholder="พูดหรือพิมพ์ตรงนี้">${esc(v.text)}</textarea></div>
-    <button class="btn ghost full" data-act="v-parse" style="margin-bottom:1rem">${v.phase === 'review' ? '↻ แยกรายการใหม่จากข้อความ' : 'แยกเป็นรายการ'}</button>
-    ${v.phase === 'review' ? `<h3>ตรวจก่อนบันทึก (${v.items.length} รายการ)</h3>
-      ${v.items.map((it, i) => `<div class="vitem">
-        <div class="top-row"><div class="seg type"><button class="${it.type === 'expense' ? 'on exp' : ''}" data-act="vtype" data-i="${i}" data-v="expense">จ่าย</button><button class="${it.type === 'income' ? 'on inc' : ''}" data-act="vtype" data-i="${i}" data-v="income">รับ</button></div><button class="x" data-act="vdel" data-i="${i}" aria-label="ลบ">✕</button></div>
-        <div class="field" style="margin-bottom:.5rem"><input data-vi="${i}" data-vf="desc" value="${esc(it.desc)}" placeholder="รายละเอียด"></div>
-        <div class="grid2"><input class="num" inputmode="decimal" data-vi="${i}" data-vf="amount" value="${esc(it.amount)}" placeholder="บาท"><select data-vi="${i}" data-vf="category">${catOpts(it.type, it.category)}</select></div>
-      </div>`).join('')}
-      <button class="addbtn" data-act="vadd">+ เพิ่มอีกรายการ</button>
-      <div class="grid2" style="margin-top:.6rem"><div class="field"><label>บัญชี</label><select data-vc="account">${myAccounts().map(a => `<option value="${esc(a.id)}" ${a.id === v.account ? 'selected' : ''}>${a.kind === 'cash' ? '💵' : '🏦'} ${esc(a.name)}</option>`).join('')}</select></div>
-      <div class="field"><label>วันที่</label><input type="date" data-vc="date" value="${esc(v.date)}"></div></div>
-      <div class="sticky-save">${total ? `<div class="muted small" style="margin-bottom:.4rem;text-align:center">รวมรายจ่าย ${fmt(total)} บาท</div>` : ''}
-      <button class="btn pri full" data-act="v-save" id="v-save">บันทึกทั้งหมด ${v.items.length} รายการ</button></div>` : ''}
-  </div></div>`;
-  if (!canMic && v.phase === 'listen') setTimeout(() => { const el = $('#v-text'); if (el && !el.value) el.focus(); }, 80);
-}
-
-async function saveVoice() {
-  const v = S.voice;
-  const items = v.items.map(it => ({ type: it.type, desc: it.desc.trim(), amount: parseFloat(String(it.amount).replace(/,/g, '')), category: it.category }));
-  const bad = items.findIndex(it => !(it.amount > 0));
-  if (bad >= 0) { toast(`รายการที่ ${bad + 1} ยังไม่มีจำนวนเงิน`, 'bad'); return; }
-  if (!v.account) { toast('ยังไม่มีบัญชี ไปเพิ่มที่หน้าตั้งค่าก่อน', 'bad'); return; }
-  const now = new Date();
-  const payload = items.map(it => Object.assign(it, { id: uid('t'), account: v.account, date: v.date || todayStr(), time: v.date === todayStr() ? hm(now) : '', note: '' }));
-  const btn = $('#v-save'); if (btn) { btn.disabled = true; btn.textContent = 'กำลังบันทึก…'; }
-  const prev = levelsNow();
-  try {
-    const r = await api('addMany', { member: S.me, items: payload });
-    r.items.forEach(t => { if (!S.tx.some(x => x.id === t.id)) S.tx.push(t); });
-    store.set('kmt_lastacc', v.account);
-    store.set('kmt_cache', { settings: S.settings, transactions: S.tx });
-    learnPairs(payload);
-    closeModal(); render(); toast(`บันทึกแล้ว ${payload.length} รายการ ✓`); afterSaveBudgetCheck(prev);
-  } catch (e) { toast(errText(e), 'bad'); if (btn) { btn.disabled = false; btn.textContent = `บันทึกทั้งหมด ${v.items.length} รายการ`; } }
-}
-
-function formMic() {
-  const f = S.form;
-  if (!SR) { const el = $('#f-desc'); el.focus(); toast('กดปุ่ม 🎤 บนแป้นพิมพ์มือถือแล้วพูดได้เลย'); return; }
-  const btn = $('#f-mic');
-  if (rec) { stopListening(); btn.classList.remove('rec'); return; }
-  btn.classList.add('rec');
-  listen({
-    onText: t => { const el = $('#f-desc'); if (el) el.value = t; },
-    onError: err => toast(MIC_ERR[err] || 'ใช้ไมค์ไม่ได้', 'bad'),
-    onEnd: text => {
-      if (!S.form) return;
-      const items = Parser.parse(text, S.settings.categories, S.settings.learned);
-      if (items[0]) {
-        const it = items[0];
-        f.desc = it.desc || text;
-        if (it.amount && !parseFloat(f.amount)) {
-          f.amount = String(it.amount);
-          if (f.mode === 'add') f.type = it.type;
-        }
-        if (f.autoCat) f.category = Parser.categoryFor(f.type, f.desc, S.settings.categories, S.settings.learned);
-        if (it.accountHint) f.account = defaultAccount(it.accountHint);
-      } else if (text) f.desc = text;
-      renderForm();
-    }
-  });
 }
 
 /* ----- ส่งออก ----- */
@@ -1081,32 +973,24 @@ document.addEventListener('click', async e => {
     case 'pin-key': if ((S._pinEntry || '').length < 12) { S._pinEntry = (S._pinEntry || '') + el.dataset.k; S._pinErr = ''; render(); } break;
     case 'pin-del': S._pinEntry = (S._pinEntry || '').slice(0, -1); render(); break;
     case 'pin-ok': submitPin(); break;
-    case 'pick-me': S.me = el.dataset.id; S.view = S.me; store.set('kmt_me', S.me); render(); break;
-    case 'who': if (S.dirty) { toast('บันทึกการตั้งค่าก่อนนะ', 'bad'); break; } S.me = null; store.del('kmt_me'); render(); break;
+    case 'pick-me': S.me = el.dataset.id; S.view = adminId(); store.set('kmt_me', S.me); render(); break;
+    case 'who': if (isAdmin()) break; if (S.dirty) { toast('บันทึกการตั้งค่าก่อนนะ', 'bad'); break; } S.me = null; store.del('kmt_me'); render(); break;
     case 'tab': if (S.tab === 'settings' && el.dataset.tab !== 'settings' && S.dirty) { toast('ยังไม่ได้บันทึกการตั้งค่า — กด 💾 ก่อน', 'bad'); break; } S.tab = el.dataset.tab; if (S.tab !== 'settings') S.draft = null; render(); window.scrollTo(0, 0); break;
     case 'view': S.view = el.dataset.id; render(); break;
     case 'unit': S.unit = el.dataset.u; S.anchor = todayStr(); render(); break;
     case 'shift': S.anchor = shiftAnchor(S.unit, S.anchor, Number(el.dataset.d)); render(); break;
     case 'refresh': reload(true).then(() => toast('อัปเดตแล้ว')); break;
     case 'add': openForm(el.dataset.type); break;
-    case 'voice': openVoice(); break;
     case 'open-tx': openTxDetail(el.dataset.id); break;
     case 'close': closeModal(); break;
     case 'ftype': { const f = S.form; f.type = el.dataset.v; const cats = S.settings.categories[f.type]; if (!cats.some(c => c.id === f.category)) f.category = f.autoCat && f.desc ? Parser.categoryFor(f.type, f.desc, S.settings.categories, S.settings.learned) : (cats[0] ? cats[0].id : ''); renderForm(); break; }
     case 'fcat': S.form.category = el.dataset.id; S.form.autoCat = false; renderForm(); break;
     case 'facc': S.form.account = el.dataset.id; renderForm(); break;
-    case 'form-mic': formMic(); break;
     case 'form-save': saveForm(); break;
     case 'tx-delete': deleteTx(); break;
     case 'slip-pick': $('#slip-file').click(); break;
     case 'slip-remove': S.form.slip = null; S.form.removeSlip = true; renderForm(); break;
     case 'slip-view': showSlip(el.dataset.id); break;
-    case 'v-mic': if (S.voice.listening) { if (rec) rec.stop(); } else startVoice(); break;
-    case 'v-parse': S.voice.text = $('#v-text').value; parseVoice(); break;
-    case 'vtype': { const it = S.voice.items[+el.dataset.i]; it.type = el.dataset.v; it.category = Parser.categoryFor(it.type, it.desc, S.settings.categories, S.settings.learned); renderVoice(); break; }
-    case 'vdel': S.voice.items.splice(+el.dataset.i, 1); if (!S.voice.items.length) S.voice.phase = 'listen'; renderVoice(); break;
-    case 'vadd': S.voice.items.push({ type: 'expense', desc: '', amount: '', category: S.settings.categories.expense[0].id }); renderVoice(); break;
-    case 'v-save': saveVoice(); break;
     case 'fs': store.set('kmt_fs', el.dataset.v); document.documentElement.classList.toggle('fs-xl', el.dataset.v === 'xl'); render(); break;
     case 'add-member': S.draft.members.push({ id: uid('m_'), name: 'คนใหม่', emoji: '🙂', accounts: [{ id: uid('a_'), name: 'ธนาคาร', kind: 'bank', opening: 0 }, { id: uid('a_'), name: 'เงินสด', kind: 'cash', opening: 0 }], budget: { week: 0, month: 0, warnPct: 80 } }); S.dirty = true; render(); break;
     case 'add-acc': S.draft.members[+el.dataset.mi].accounts.push({ id: uid('a_'), name: 'บัญชีใหม่', kind: 'bank', opening: 0 }); S.dirty = true; render(); break;
@@ -1117,7 +1001,7 @@ document.addEventListener('click', async e => {
       if (act === 'del-member') {
         const m = d.members[+el.dataset.mi];
         if (S.tx.some(t => t.owner === m.id)) { toast('ลบไม่ได้ เพราะคนนี้มีรายการอยู่แล้ว', 'bad'); break; }
-        if (m.id === S.me) { toast('ลบตัวเองไม่ได้', 'bad'); break; }
+        if (m.id === adminId()) { toast('ลบผู้ดูแลไม่ได้', 'bad'); break; }
         d.members.splice(+el.dataset.mi, 1);
       } else if (act === 'del-acc') {
         const m = d.members[+el.dataset.mi], a = m.accounts[+el.dataset.ai];
@@ -1135,14 +1019,14 @@ document.addEventListener('click', async e => {
       const d = S.draft;
       d.members.forEach(m => { m.name = (m.name || '').trim() || 'ไม่มีชื่อ'; m.accounts.forEach(a => { a.name = (a.name || '').trim() || 'บัญชี'; a.opening = Number(a.opening) || 0; }); m.budget = m.budget || {}; ['week', 'month'].forEach(k => m.budget[k] = Math.max(0, Number(m.budget[k]) || 0)); m.budget.warnPct = Math.min(100, Math.max(1, Number(m.budget.warnPct) || 80)); });
       ['expense', 'income'].forEach(t => d.categories[t].forEach(c => c.name = (c.name || '').trim() || 'ไม่มีชื่อ'));
-      d.learned = S.settings.learned;
+      d.learned = S.settings.learned; d.adminMember = adminId();
       try { await api('saveSettings', { settings: d }); S.settings = deepCopy(d); S.draft = null; S.dirty = false; store.set('kmt_cache', { settings: S.settings, transactions: S.tx }); render(); toast('บันทึกการตั้งค่าแล้ว ✓'); }
       catch (err) { toast(errText(err), 'bad'); el.disabled = false; el.textContent = '💾 บันทึกการตั้งค่า'; }
       break;
     }
     case 'export': exportCsv(); break;
     case 'demo-reset': store.del('kmt_demo'); reload(true); toast('รีเซ็ตข้อมูลตัวอย่างแล้ว'); break;
-    case 'logout': store.del('kmt_pin'); store.del('kmt_me'); store.del('kmt_cache'); S.pin = null; S.me = null; S.settings = null; S.tx = []; S.draft = null; S.dirty = false; S.tab = 'home'; render(); break;
+    case 'logout': store.del('kmt_pin'); store.del('kmt_me'); store.del('kmt_role'); S.role = null; store.del('kmt_cache'); S.pin = null; S.me = null; S.settings = null; S.tx = []; S.draft = null; S.dirty = false; S.tab = 'home'; render(); break;
   }
 });
 
@@ -1154,15 +1038,10 @@ document.addEventListener('input', e => {
       const c = Parser.categoryFor(S.form.type, t.value, S.settings.categories, S.settings.learned);
       if (c !== S.form.category) { S.form.category = c; document.querySelectorAll('[data-act="fcat"]').forEach(b => b.classList.toggle('on', b.dataset.id === c)); }
     }
-  } else if (t.dataset.vf && S.voice) {
-    const it = S.voice.items[+t.dataset.vi]; it[t.dataset.vf] = t.value;
-  } else if (t.dataset.vc && S.voice) { S.voice[t.dataset.vc] = t.value; }
-  else if (t.id === 'v-text' && S.voice) { S.voice.text = t.value; }
-  else if (t.dataset.s && S.draft) { setPath(S.draft, t.dataset.s, t.dataset.num ? t.value.replace(/[^\d.]/g, '') : t.value); if (!S.dirty) { S.dirty = true; const pos = t.selectionStart; render(); const again = document.querySelector(`[data-s="${t.dataset.s}"]`); if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (er) {} } } }
+  } else if (t.dataset.s && S.draft) { setPath(S.draft, t.dataset.s, t.dataset.num ? t.value.replace(/[^\d.]/g, '') : t.value); if (!S.dirty) { S.dirty = true; const pos = t.selectionStart; render(); const again = document.querySelector(`[data-s="${t.dataset.s}"]`); if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (er) {} } } }
 });
 document.addEventListener('change', async e => {
   const t = e.target;
-  if (t.dataset.vf === 'category' || t.dataset.vc) return; // จัดการแล้วใน input
   if (t.id === 'slip-file' && t.files && t.files[0]) {
     try { S.form.slip = await compressImage(t.files[0]); S.form.removeSlip = false; renderForm(); }
     catch (err) { toast('เปิดรูปไม่ได้', 'bad'); }
