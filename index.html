@@ -109,8 +109,12 @@ h3{font-size:1rem;margin:0 0 .5rem}
 .tx:first-child{border-top:0}
 .tx .em{width:2.6rem;height:2.6rem;border-radius:13px;background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:1.25rem;flex:0 0 auto}
 .tx .mid{flex:1;min-width:0}
-.tx .t1{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tx .t2{font-size:.8rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tx{align-items:flex-start}
+.tx .em{margin-top:.15rem}
+.tx .t1{font-weight:600;line-height:1.4;overflow-wrap:anywhere;word-break:break-word}
+.tx .t2{font-size:.8rem;color:var(--muted);line-height:1.45;margin-top:.1rem;overflow-wrap:anywhere}
+.tx .amt{margin-top:.1rem}
+.tx .edit{font-size:.75rem;color:var(--brand);font-weight:500}
 .tx .amt{font-weight:700;white-space:nowrap}
 .dayhead{display:flex;justify-content:space-between;font-size:.85rem;color:var(--muted);margin:1rem .2rem .35rem}
 .empty{text-align:center;color:var(--muted);padding:1.4rem .5rem}
@@ -657,7 +661,7 @@ function txRow(t, showOwner) {
   const sign = t.type === 'income' ? '+' : '−';
   const meta = [c.name, acc ? acc.name : '', t.time, showOwner && owner ? owner.name : ''].filter(Boolean).join(' · ');
   return `<button class="tx" data-act="open-tx" data-id="${esc(t.id)}"><span class="em">${esc(c.emoji || '•')}</span>
-    <span class="mid"><div class="t1">${esc(t.desc || c.name)}${t.slipId ? ' 📎' : ''}</div><div class="t2">${esc(meta)}</div></span>
+    <span class="mid"><div class="t1">${esc(t.desc || c.name)}${t.slipId ? ' 📎' : ''}</div><div class="t2">${esc(meta)}${t.owner === S.me ? ' <span class="edit">· ✏️ แก้ไข</span>' : ''}</div></span>
     <span class="amt num ${t.type === 'income' ? 'in' : 'out'}">${sign}${fmt(t.amount)}</span></button>`;
 }
 
@@ -681,7 +685,7 @@ function homeView() {
     <button class="mic-big" data-act="voice"><span class="ico">🎤</span> กดแล้วพูดบันทึก</button>
     <div class="two" style="margin-bottom:.4rem"><button class="btn out" data-act="add" data-type="expense">− รายจ่าย</button><button class="btn in" data-act="add" data-type="income">+ รายรับ</button></div>
     <div class="who-for">บันทึกในชื่อ ${esc(meM().emoji || '')} ${esc(meM().name)}</div>
-    <section class="card"><h3>รายการล่าสุด</h3>
+    <section class="card"><h3>รายการล่าสุด <span class="muted small" style="font-weight:400">· แตะรายการเพื่อแก้ไข/ลบ</span></h3>
       ${recent.length ? recent.map(t => txRow(t, v === 'all')).join('') : '<div class="empty">ยังไม่มีรายการ<br>ลองกด 🎤 แล้วพูดว่า "กาแฟ 50 ข้าวเที่ยง 70"</div>'}
       ${recent.length ? '<button class="linkbtn" data-act="tab" data-tab="summary">ดูทั้งหมด ›</button>' : ''}
     </section>`;
